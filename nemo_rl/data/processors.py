@@ -111,7 +111,10 @@ def helpsteer3_data_processor(
 
     # Create ground truth from the preferred completion for environment evaluation
     ground_truth = " ".join([msg["content"] for msg in preferred_completion])
-    extra_env_info = {"ground_truth": ground_truth}
+    extra_env_info = {
+        "ground_truth": ground_truth,
+        "gold_solution": ground_truth,
+    }
 
     loss_multiplier = 1.0
     if length > max_seq_length:
@@ -320,7 +323,10 @@ def math_data_processor(
     """Process a datum dictionary (directly loaded from dataset) into a DatumSpec for the Math Environment."""
     problem = datum_dict["problem"]
     solution = str(datum_dict["expected_answer"])
-    extra_env_info = {"ground_truth": solution}
+    extra_env_info = {
+        "ground_truth": solution,
+        "gold_solution": solution,
+    }
 
     message_log: LLMMessageLogType = []
 
@@ -390,7 +396,10 @@ def math_hf_data_processor(
     """Process a datum dictionary (directly loaded from data/hf_datasets/openmathinstruct2.py) into a DatumSpec for the Reward Model Environment."""
     user_message = datum_dict["messages"]
     problem = user_message[0]["content"]
-    extra_env_info = {"ground_truth": user_message[1]["content"]}
+    extra_env_info = {
+        "ground_truth": user_message[1]["content"],
+        "gold_solution": user_message[1]["content"],
+    }
 
     message_log: LLMMessageLogType = []
     formatted_content = (
@@ -471,7 +480,10 @@ def vlm_hf_data_processor(
 
     user_message = datum_dict["messages"]
     problem = user_message[0]["content"]
-    extra_env_info = {"ground_truth": user_message[1]["content"]}
+    extra_env_info = {
+        "ground_truth": user_message[1]["content"],
+        "gold_solution": user_message[1]["content"],
+    }
 
     message_log: VLMMessageLogType = []
     ### only one round of interaction is assumed, this can easily be extended to a conversational setting
@@ -609,7 +621,10 @@ def multichoice_qa_processor(
     question = datum_dict["question"]
     answer = str(datum_dict["answer"])
     options = datum_dict["options"]
-    extra_env_info = {"ground_truth": answer}
+    extra_env_info = {
+        "ground_truth": answer,
+        "gold_solution": answer,
+    }
     if "subject" in datum_dict:
         extra_env_info.update({"subject": datum_dict["subject"]})
 

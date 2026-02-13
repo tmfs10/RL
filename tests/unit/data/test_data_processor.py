@@ -100,6 +100,8 @@ def test_math_data_processor():
 
     assert dataset[0]["extra_env_info"]["ground_truth"] == "answer1"
     assert dataset[1]["extra_env_info"]["ground_truth"] == "answer2"
+    assert dataset[0]["extra_env_info"]["gold_solution"] == "answer1"
+    assert dataset[1]["extra_env_info"]["gold_solution"] == "answer2"
 
 
 @pytest.mark.hf_gated
@@ -185,6 +187,7 @@ def test_math_hf_data_processor_without_prompt():
     )
 
     assert result["extra_env_info"]["ground_truth"] == "2"
+    assert result["extra_env_info"]["gold_solution"] == "2"
     assert result["loss_multiplier"] == 1.0
     assert len(result["message_log"]) == 1
     assert result["message_log"][0]["role"] == "user"
@@ -288,12 +291,17 @@ def test_helpsteer3_data_processor():
     assert out["idx"] == 7
     assert out.get("task_name") == "helpsteer3"
     assert "message_log" in out and isinstance(out["message_log"], list)
-    assert "extra_env_info" in out and "ground_truth" in out["extra_env_info"]
+    assert (
+        "extra_env_info" in out
+        and "ground_truth" in out["extra_env_info"]
+        and "gold_solution" in out["extra_env_info"]
+    )
     assert isinstance(out["length"], int)
     assert out["loss_multiplier"] == 1.0
 
     # Ground truth should be space-joined assistant responses
     assert out["extra_env_info"]["ground_truth"] == "Hi there"
+    assert out["extra_env_info"]["gold_solution"] == "Hi there"
 
     # Tokenization behavior: only first message has non-empty token_ids
     msg_log = out["message_log"]

@@ -12,6 +12,8 @@ distillation:
     max_val_samples: 512
     topk_logits_k: 64
     seed: 42
+    self_distillation: false
+    gold_solution_key: "gold_solution"
     # "auto": enable tokenizer alignment when teacher/student tokenizers differ.
     # "legacy": require tokenizer/vocab equality (old behavior).
     tokenizer_alignment_mode: "auto"

@@ -9,6 +9,12 @@ We provide an example on-policy distillation experiment using the [DeepScaler da
 > Distillation now supports teacher/student tokenizer mismatch via GOLD-style alignment (`distillation.tokenizer_alignment_mode=auto`, default).  
 > The mismatch-alignment path currently requires `loss_fn.kl_type=forward`.
 
+> [!NOTE]
+> Self-distillation is available via `distillation.self_distillation=true`.
+> In this mode, teacher logits are computed from the student model by conditioning on:
+> `user("{prompt}\\n\\nGround truth solution:\\n{gold_solution}") + assistant(generated_response)`.
+> The gold-solution field defaults to `extra_env_info["gold_solution"]` and can be changed with `distillation.gold_solution_key`.
+
 ## On-policy Distillation Single Node
 
 To run on-policy distillation on a single GPU using `Qwen/Qwen3-1.7B-Base` as the student and `Qwen/Qwen3-4B` as the teacher:
@@ -24,6 +30,14 @@ uv run python examples/run_distillation.py \
   policy.model_name="Qwen/Qwen3-1.7B-Base" \
   teacher.model_name="Qwen/Qwen3-4B" \
   cluster.gpus_per_node=8
+```
+
+Run self-distillation (student-as-teacher) with:
+
+```sh
+uv run python examples/run_distillation.py \
+  distillation.self_distillation=true \
+  distillation.gold_solution_key="gold_solution"
 ```
 
 ## On-policy Distillation Multi-node

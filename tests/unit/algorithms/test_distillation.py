@@ -837,3 +837,128 @@ def test_setup_auto_alignment_requires_forward_kl(monkeypatch):
     ):
         mock_ckpt_mgr.return_value.get_latest_checkpoint_path.return_value = None
         distil_mod.setup(master_config, student_tokenizer, dataset, None)
+
+
+def test_self_distillation_uses_student_logits(monkeypatch, mock_components):
+    """Self-distillation should compute teacher logits from the student policy."""
+    mock_components["master_config"]["distillation"]["self_distillation"] = True
+    mock_components["master_config"]["distillation"]["gold_solution_key"] = (
+        "gold_solution"
+    )
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+
+    def _fake_rollout(
+        policy_generation,
+        input_batch,
+        tokenizer,
+        task_to_env,
+        max_seq_len,
+        max_rollout_turns,
+        greedy=False,
+    ):
+        for i, message_log in enumerate(input_batch["message_log"]):
+            generated_token_ids = torch.tensor([7, 8, 9], dtype=torch.int64)
+            message_log.append(
+                {
+                    "role": "assistant",
+                    "content": "generated answer",
+                    "token_ids": generated_token_ids,
+                    "generation_logprobs": torch.zeros(
+                        len(generated_token_ids), dtype=torch.float32
+                    ),
+                }
+            )
+            input_batch["extra_env_info"][i]["gold_solution"] = "42"
+
+        return input_batch, {"mean_gen_tokens_per_sample": 3.0}
+
+    monkeypatch.setattr(distil_mod, "_should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(distil_mod, "run_multi_turn_rollout", _fake_rollout)
+
+    def _mock_topk(data, k, timer=None):
+        bsz, seq_len = data["input_ids"].shape
+        return {
+            "topk_logits": torch.randn(bsz, seq_len, k),
+            "topk_indices": torch.randint(0, 16, (bsz, seq_len, k)),
+        }
+
+    mock_components["student_policy"].get_topk_logits.side_effect = _mock_topk
+
+    distillation_train(
+        mock_components["student_policy"],
+        None,
+        mock_components["student_generation"],
+        mock_components["train_dataloader"],
+        mock_components["val_dataloader"],
+        mock_components["tokenizer"],
+        mock_components["loss_fn"],
+        mock_components["task_to_env"],
+        mock_components["val_task_to_env"],
+        mock_components["logger"],
+        mock_components["checkpointer"],
+        _default_distillation_save_state(),
+        mock_components["master_config"],
+    )
+
+    assert mock_components["student_policy"].get_topk_logits.call_count >= 1
+    assert mock_components["teacher_policy"].get_topk_logits.call_count == 0
+
+
+def test_self_distillation_missing_gold_solution_raises(monkeypatch, mock_components):
+    mock_components["master_config"]["distillation"]["self_distillation"] = True
+    mock_components["master_config"]["distillation"]["gold_solution_key"] = (
+        "gold_solution"
+    )
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+
+    def _fake_rollout(
+        policy_generation,
+        input_batch,
+        tokenizer,
+        task_to_env,
+        max_seq_len,
+        max_rollout_turns,
+        greedy=False,
+    ):
+        for message_log in input_batch["message_log"]:
+            generated_token_ids = torch.tensor([7, 8, 9], dtype=torch.int64)
+            message_log.append(
+                {
+                    "role": "assistant",
+                    "content": "generated answer",
+                    "token_ids": generated_token_ids,
+                    "generation_logprobs": torch.zeros(
+                        len(generated_token_ids), dtype=torch.float32
+                    ),
+                }
+            )
+        return input_batch, {"mean_gen_tokens_per_sample": 3.0}
+
+    monkeypatch.setattr(distil_mod, "_should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(distil_mod, "run_multi_turn_rollout", _fake_rollout)
+
+    def _mock_topk(data, k, timer=None):
+        bsz, seq_len = data["input_ids"].shape
+        return {
+            "topk_logits": torch.randn(bsz, seq_len, k),
+            "topk_indices": torch.randint(0, 16, (bsz, seq_len, k)),
+        }
+
+    mock_components["student_policy"].get_topk_logits.side_effect = _mock_topk
+
+    with pytest.raises(ValueError, match="missing required key 'gold_solution'"):
+        distillation_train(
+            mock_components["student_policy"],
+            None,
+            mock_components["student_generation"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            mock_components["task_to_env"],
+            mock_components["val_task_to_env"],
+            mock_components["logger"],
+            mock_components["checkpointer"],
+            _default_distillation_save_state(),
+            mock_components["master_config"],
+        )
