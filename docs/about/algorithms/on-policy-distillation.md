@@ -5,6 +5,10 @@ We provide an example on-policy distillation experiment using the [DeepScaler da
 > [!NOTE]
 > Distillation currently supports the DTensor and vLLM generation backend. Megatron generation/training paths are not supported yet.
 
+> [!NOTE]
+> Distillation now supports teacher/student tokenizer mismatch via GOLD-style alignment (`distillation.tokenizer_alignment_mode=auto`, default).  
+> The mismatch-alignment path currently requires `loss_fn.kl_type=forward`.
+
 ## On-policy Distillation Single Node
 
 To run on-policy distillation on a single GPU using `Qwen/Qwen3-1.7B-Base` as the student and `Qwen/Qwen3-4B` as the teacher:

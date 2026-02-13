@@ -1950,3 +1950,36 @@ def test_distillation_loss_fn_call():
     expected_fields = ["loss"]
     for field in expected_fields:
         assert field in metrics
+
+
+def test_distillation_loss_gold_hybrid_forward():
+    """Test GOLD-style hybrid distillation path with unmatched mass."""
+    data, student_logits = setup_distillation_test_data()
+
+    teacher_probs = torch.softmax(data["teacher_topk_logits"], dim=-1)
+    # Keep 80% mass on matched support and route 20% to unmatched mass.
+    data["teacher_topk_probs"] = teacher_probs * 0.8
+    data["teacher_unmatched_prob"] = 1.0 - data["teacher_topk_probs"].sum(dim=-1)
+
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "use_gold_hybrid": True,
+            "unmatched_floor_logprob": -100.0,
+        }
+    )
+
+    loss, metrics = loss_fn(
+        student_logits,
+        data,
+        global_valid_seqs=torch.sum(data["sample_mask"]),
+        global_valid_toks=torch.sum(
+            data["sample_mask"].unsqueeze(-1) * data["token_mask"]
+        ),
+    )
+
+    assert loss.dim() == 0
+    assert torch.isfinite(loss)
+    assert "loss" in metrics

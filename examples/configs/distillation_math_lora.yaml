@@ -1,0 +1,32 @@
+defaults: distillation_math.yaml
+
+checkpointing:
+    checkpoint_dir: "checkpoints/distillation-lora-${policy.model_name}"
+
+policy:
+    dtensor_cfg:
+        _v2: true
+        lora_cfg:
+            enabled: true
+            target_modules: []
+            exclude_modules: []
+            match_all_linear: true
+            dim: 64
+            alpha: 128
+            dropout: 0.0
+            dropout_position: "post"
+            lora_A_init: "xavier"
+            # Triton LoRA is unsupported when tensor_parallel_size > 1.
+            # distillation_math.yaml uses TP=2 by default.
+            use_triton: false
+
+logger:
+    log_dir: "logs/distillation-lora"
+    wandb:
+        name: "distillation-lora-${data.train.dataset_name}-${teacher.model_name}-${policy.model_name}-${loss_fn.kl_type}-${distillation.topk_logits_k}"
+    swanlab:
+        name: "distillation-lora-${data.train.dataset_name}-${teacher.model_name}-${policy.model_name}-${loss_fn.kl_type}-${distillation.topk_logits_k}"
+    tensorboard:
+        log_dir: "tb_logs-distillation-lora-${data.train.dataset_name}"
+    mlflow:
+        run_name: "distillation-lora-math-cl-logger"

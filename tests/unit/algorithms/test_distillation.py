@@ -655,3 +655,185 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
         # Configure mocks to skip checkpoint loading
         mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
         setup(master_config, tokenizer, dataset, None)
+
+
+def test_setup_auto_alignment_uses_teacher_tokenizer(monkeypatch):
+    from unittest.mock import MagicMock, patch
+
+    import nemo_rl.algorithms.distillation as distil_mod
+
+    master_config = {
+        "policy": {
+            "model_name": "student-model",
+            "tokenizer": {"name": "student-model"},
+            "generation": {
+                "backend": "vllm",
+                "colocated": {
+                    "enabled": True,
+                    "resources": {"gpus_per_node": None, "num_nodes": None},
+                },
+            },
+            "dtensor_cfg": {"enabled": False},
+        },
+        "teacher": {
+            "model_name": "teacher-model",
+            "tokenizer": {"name": "teacher-model"},
+            "dtensor_cfg": {"enabled": False},
+        },
+        "loss_fn": {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+        },
+        "distillation": {
+            "seed": 42,
+            "num_prompts_per_step": 1,
+            "max_num_epochs": 1,
+            "max_num_steps": 1,
+            "val_period": 0,
+            "val_at_start": False,
+            "val_at_end": False,
+            "topk_logits_k": 8,
+            "tokenizer_alignment_mode": "auto",
+        },
+        "data": {"shuffle": False},
+        "logger": {},
+        "checkpointing": {},
+        "cluster": {"num_nodes": 1, "gpus_per_node": 1},
+    }
+
+    student_tokenizer = MagicMock()
+    student_tokenizer.get_vocab.return_value = {"a": 0}
+    student_tokenizer.__len__.return_value = 1
+
+    teacher_tokenizer = MagicMock()
+    teacher_tokenizer.get_vocab.return_value = {"b": 0}
+    teacher_tokenizer.__len__.return_value = 1
+
+    dataset = MagicMock()
+    dataset.__len__ = MagicMock(return_value=1)
+
+    class DummyCluster:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def world_size(self):
+            return 1
+
+        def get_master_address_and_port(self):
+            return ("127.0.0.1", 12345)
+
+    class DummyVllmGeneration:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def finish_generation(self):
+            return None
+
+        def prepare_refit_info(self, *args, **kwargs):
+            return None
+
+    with (
+        patch.object(distil_mod, "RayVirtualCluster", DummyCluster),
+        patch.object(distil_mod, "Logger"),
+        patch.object(distil_mod, "CheckpointManager") as mock_ckpt_mgr,
+        patch.object(distil_mod, "StatefulDataLoader"),
+        patch.object(distil_mod, "Policy") as mock_policy,
+        patch.object(distil_mod, "VllmGeneration", DummyVllmGeneration),
+        patch.object(distil_mod, "get_tokenizer", return_value=teacher_tokenizer),
+        patch.object(distil_mod, "check_vocab_equality", side_effect=AssertionError),
+    ):
+        mock_ckpt_mgr.return_value.get_latest_checkpoint_path.return_value = None
+
+        policy_instance = MagicMock()
+        policy_instance.offload_after_refit.return_value = None
+        policy_instance.prepare_refit_info.return_value = {}
+        mock_policy.return_value = policy_instance
+
+        result = distil_mod.setup(master_config, student_tokenizer, dataset, None)
+
+    returned_master_config = result[-1]
+    assert returned_master_config["distillation"]["_tokenizer_alignment_enabled"]
+    assert mock_policy.call_args_list[0].kwargs["tokenizer"] is teacher_tokenizer
+    assert mock_policy.call_args_list[1].kwargs["tokenizer"] is student_tokenizer
+
+
+def test_setup_auto_alignment_requires_forward_kl(monkeypatch):
+    from unittest.mock import MagicMock, patch
+
+    import nemo_rl.algorithms.distillation as distil_mod
+
+    master_config = {
+        "policy": {
+            "model_name": "student-model",
+            "tokenizer": {"name": "student-model"},
+            "generation": {
+                "backend": "vllm",
+                "colocated": {
+                    "enabled": True,
+                    "resources": {"gpus_per_node": None, "num_nodes": None},
+                },
+            },
+            "dtensor_cfg": {"enabled": False},
+        },
+        "teacher": {
+            "model_name": "teacher-model",
+            "tokenizer": {"name": "teacher-model"},
+            "dtensor_cfg": {"enabled": False},
+        },
+        "loss_fn": {
+            "kl_type": "mixed",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+        },
+        "distillation": {
+            "seed": 42,
+            "num_prompts_per_step": 1,
+            "max_num_epochs": 1,
+            "max_num_steps": 1,
+            "val_period": 0,
+            "val_at_start": False,
+            "val_at_end": False,
+            "topk_logits_k": 8,
+            "tokenizer_alignment_mode": "auto",
+        },
+        "data": {"shuffle": False},
+        "logger": {},
+        "checkpointing": {},
+        "cluster": {"num_nodes": 1, "gpus_per_node": 1},
+    }
+
+    student_tokenizer = MagicMock()
+    student_tokenizer.get_vocab.return_value = {"a": 0}
+    student_tokenizer.__len__.return_value = 1
+
+    teacher_tokenizer = MagicMock()
+    teacher_tokenizer.get_vocab.return_value = {"b": 0}
+    teacher_tokenizer.__len__.return_value = 1
+
+    dataset = MagicMock()
+    dataset.__len__ = MagicMock(return_value=1)
+
+    class DummyCluster:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def world_size(self):
+            return 1
+
+        def get_master_address_and_port(self):
+            return ("127.0.0.1", 12345)
+
+    with (
+        patch.object(distil_mod, "RayVirtualCluster", DummyCluster),
+        patch.object(distil_mod, "Logger"),
+        patch.object(distil_mod, "CheckpointManager") as mock_ckpt_mgr,
+        patch.object(distil_mod, "StatefulDataLoader"),
+        patch.object(distil_mod, "get_tokenizer", return_value=teacher_tokenizer),
+        pytest.raises(
+            AssertionError,
+            match="Tokenizer-mismatch distillation currently supports forward KL only",
+        ),
+    ):
+        mock_ckpt_mgr.return_value.get_latest_checkpoint_path.return_value = None
+        distil_mod.setup(master_config, student_tokenizer, dataset, None)

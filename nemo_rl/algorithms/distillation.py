@@ -29,7 +29,8 @@ from nemo_rl.algorithms.loss_functions import (
     DistillationLossDataDict,
     DistillationLossFn,
 )
-from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.algorithms.tokenizer_alignment import TokenizerAlignment
+from nemo_rl.algorithms.utils import get_tokenizer, set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
 from nemo_rl.data.datasets import AllTaskProcessedDataset
@@ -86,6 +87,9 @@ class DistillationConfig(TypedDict):
     max_val_samples: int
     topk_logits_k: int
     seed: int
+    tokenizer_alignment_mode: NotRequired[str]
+    tokenizer_alignment_unmatched_floor_logprob: NotRequired[float]
+    _tokenizer_alignment_enabled: NotRequired[bool]
 
 
 class DistillationSaveState(TypedDict):
@@ -155,6 +159,72 @@ def check_vocab_equality(
     )
 
 
+def _tokenizers_have_same_vocab(
+    student_tokenizer: TokenizerType, teacher_tokenizer: TokenizerType
+) -> bool:
+    return (student_tokenizer.get_vocab() == teacher_tokenizer.get_vocab()) and (
+        len(student_tokenizer) == len(teacher_tokenizer)
+    )
+
+
+def _get_teacher_tokenizer_from_config(
+    teacher_config: PolicyConfig,
+) -> TokenizerType:
+    tokenizer_cfg = teacher_config.get(
+        "tokenizer", {"name": teacher_config["model_name"]}
+    )
+    return cast(TokenizerType, get_tokenizer(tokenizer_cfg))
+
+
+def _retokenize_message_logs_for_teacher(
+    message_log_batch: list[list[dict[str, Any]]],
+    student_tokenizer: TokenizerType,
+    teacher_tokenizer: TokenizerType,
+    teacher_make_sequence_length_divisible_by: int,
+) -> BatchedDataDict[DatumSpec]:
+    """Build a teacher-space training batch from the current message logs."""
+    teacher_message_logs: list[list[dict[str, Any]]] = []
+    for message_log in message_log_batch:
+        teacher_message_log: list[dict[str, Any]] = []
+        for message in message_log:
+            source_token_ids = cast(torch.Tensor, message["token_ids"])
+            token_text = student_tokenizer.decode(
+                source_token_ids.tolist(),
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+            teacher_token_ids = teacher_tokenizer(
+                token_text,
+                return_tensors="pt",
+                add_special_tokens=False,
+            )["input_ids"][0]
+
+            new_message = {
+                "role": message.get("role", "assistant"),
+                "content": message.get("content", ""),
+                "token_ids": teacher_token_ids.to(torch.int64),
+            }
+            teacher_message_log.append(new_message)
+        teacher_message_logs.append(teacher_message_log)
+
+    teacher_flat_messages, teacher_input_lengths = batched_message_log_to_flat_message(
+        teacher_message_logs,
+        pad_value_dict={"token_ids": teacher_tokenizer.pad_token_id},
+        make_sequence_length_divisible_by=teacher_make_sequence_length_divisible_by,
+    )
+    teacher_train_data: BatchedDataDict[DatumSpec] = BatchedDataDict(
+        {
+            "input_ids": teacher_flat_messages["token_ids"],
+            "input_lengths": teacher_input_lengths,
+        }
+    )
+    teacher_train_data.update(
+        teacher_flat_messages.get_multimodal_dict(as_tensors=False)
+    )
+    teacher_train_data.to("cpu")
+    return teacher_train_data
+
+
 def setup(
     master_config: MasterConfig,
     tokenizer: TokenizerType,
@@ -183,7 +253,7 @@ def setup(
     policy_config = master_config["policy"]
     teacher_config = master_config["teacher"]
     generation_config = master_config["policy"]["generation"]
-    loss_config = master_config["loss_fn"]
+    loss_config = cast(DistillationLossConfig, dict(master_config["loss_fn"]))
     distillation_config = master_config["distillation"]
     data_config = master_config["data"]
     logger_config = master_config["logger"]
@@ -376,10 +446,51 @@ def setup(
     weights_path = None
     optimizer_path = None
 
-    if not bool(os.getenv("NRL_SKIP_DISTILLATION_TOKENIZER_CHECK", False)):
-        check_vocab_equality(
-            tokenizer, policy_config["model_name"], teacher_config["model_name"]
+    tokenizer_alignment_mode = distillation_config.get("tokenizer_alignment_mode", "auto")
+    if tokenizer_alignment_mode not in {"auto", "legacy"}:
+        raise ValueError(
+            f"Unknown tokenizer alignment mode: {tokenizer_alignment_mode}. "
+            "Expected one of ['auto', 'legacy']."
         )
+
+    teacher_tokenizer: TokenizerType = tokenizer
+    use_tokenizer_alignment = False
+    skip_tokenizer_check = bool(os.getenv("NRL_SKIP_DISTILLATION_TOKENIZER_CHECK", False))
+    if skip_tokenizer_check:
+        print(
+            "  ⚠️ Skipping distillation tokenizer check due to "
+            "NRL_SKIP_DISTILLATION_TOKENIZER_CHECK.",
+            flush=True,
+        )
+    else:
+        teacher_tokenizer = _get_teacher_tokenizer_from_config(teacher_config)
+        if tokenizer_alignment_mode == "legacy":
+            check_vocab_equality(
+                tokenizer, policy_config["model_name"], teacher_config["model_name"]
+            )
+        else:
+            if _tokenizers_have_same_vocab(tokenizer, teacher_tokenizer):
+                check_vocab_equality(
+                    tokenizer, policy_config["model_name"], teacher_config["model_name"]
+                )
+            else:
+                use_tokenizer_alignment = True
+                print(
+                    "  ✓ Detected tokenizer mismatch. Enabling GOLD-style "
+                    "distillation alignment.",
+                    flush=True,
+                )
+
+    distillation_config["_tokenizer_alignment_enabled"] = use_tokenizer_alignment
+    if use_tokenizer_alignment:
+        assert loss_config["kl_type"] == "forward", (
+            "Tokenizer-mismatch distillation currently supports forward KL only. "
+            "Please set loss_fn.kl_type=forward."
+        )
+    loss_config["use_gold_hybrid"] = use_tokenizer_alignment
+    loss_config["unmatched_floor_logprob"] = distillation_config.get(
+        "tokenizer_alignment_unmatched_floor_logprob", -100.0
+    )
 
     if "megatron_cfg" in teacher_config and teacher_config["megatron_cfg"]["enabled"]:
         ## NOTE: this is equal to the total number of scheduler steps
@@ -393,7 +504,7 @@ def setup(
         name_prefix="teacher",
         cluster=train_cluster,
         config=teacher_config,
-        tokenizer=tokenizer,
+        tokenizer=teacher_tokenizer,
         weights_path=weights_path,
         optimizer_path=optimizer_path,
         init_optimizer=False,
@@ -554,6 +665,18 @@ def distillation_train(
     max_steps = master_config["distillation"][
         "max_num_steps"
     ]  # max number of steps to train for
+    use_tokenizer_alignment = master_config["distillation"].get(
+        "_tokenizer_alignment_enabled", False
+    )
+    teacher_tokenizer: Optional[TokenizerType] = None
+    tokenizer_alignment: Optional[TokenizerAlignment] = None
+    if use_tokenizer_alignment:
+        teacher_tokenizer = _get_teacher_tokenizer_from_config(master_config["teacher"])
+        tokenizer_alignment = TokenizerAlignment(
+            student_tokenizer=tokenizer,
+            teacher_tokenizer=teacher_tokenizer,
+        )
+        print("▶ Tokenizer alignment enabled for teacher top-k projection.", flush=True)
 
     # Run validation at the start if configured
     if val_at_start and total_steps == 0:
@@ -702,13 +825,44 @@ def distillation_train(
 
                 print("▶ Computing teacher logprobs...", flush=True)
                 with timer.time("teacher_logprob_inference"):
+                    teacher_train_data: BatchedDataDict[Any]
+                    if use_tokenizer_alignment:
+                        assert teacher_tokenizer is not None
+                        teacher_train_data = _retokenize_message_logs_for_teacher(
+                            repeated_batch["message_log"],
+                            student_tokenizer=tokenizer,
+                            teacher_tokenizer=teacher_tokenizer,
+                            teacher_make_sequence_length_divisible_by=master_config[
+                                "teacher"
+                            ].get("make_sequence_length_divisible_by", 1),
+                        )
+                    else:
+                        teacher_train_data = train_data
+
                     teacher_topk = teacher_policy.get_topk_logits(
-                        train_data,
+                        teacher_train_data,
                         k=master_config["distillation"]["topk_logits_k"],
                         timer=timer,
                     )
-                    train_data["teacher_topk_logits"] = teacher_topk["topk_logits"]
-                    train_data["teacher_topk_indices"] = teacher_topk["topk_indices"]
+                    if use_tokenizer_alignment:
+                        assert tokenizer_alignment is not None
+                        aligned_teacher_topk = tokenizer_alignment.project_teacher_topk(
+                            teacher_topk_logits=teacher_topk["topk_logits"],
+                            teacher_topk_indices=teacher_topk["topk_indices"],
+                        )
+                        train_data["teacher_topk_logits"] = teacher_topk["topk_logits"]
+                        train_data["teacher_topk_indices"] = aligned_teacher_topk[
+                            "topk_indices"
+                        ]
+                        train_data["teacher_topk_probs"] = aligned_teacher_topk[
+                            "topk_probs"
+                        ]
+                        train_data["teacher_unmatched_prob"] = aligned_teacher_topk[
+                            "unmatched_prob"
+                        ]
+                    else:
+                        train_data["teacher_topk_logits"] = teacher_topk["topk_logits"]
+                        train_data["teacher_topk_indices"] = teacher_topk["topk_indices"]
 
                 print("▶ Preparing for training...", flush=True)
                 with timer.time("training_prep"):
