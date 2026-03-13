@@ -91,6 +91,7 @@ class DistillationConfig(TypedDict):
     gold_solution_key: NotRequired[str]
     tokenizer_alignment_mode: NotRequired[str]
     tokenizer_alignment_unmatched_floor_logprob: NotRequired[float]
+    aux_weight: NotRequired[float]
     _tokenizer_alignment_enabled: NotRequired[bool]
 
 
@@ -431,6 +432,35 @@ def _align_self_teacher_topk_to_train_mask(
     return aligned_logits, aligned_indices
 
 
+def _pad_sequence_tensor_to_length(
+    tensor: torch.Tensor,
+    target_seq_len: int,
+    pad_value: int | float = 0,
+) -> torch.Tensor:
+    """Right-pad a tensor on sequence dimension 1 to target_seq_len."""
+    if tensor.ndim < 2:
+        raise ValueError(
+            f"Expected tensor with rank >= 2 for sequence padding, got shape {tuple(tensor.shape)}."
+        )
+    current_seq_len = int(tensor.shape[1])
+    if current_seq_len > target_seq_len:
+        raise ValueError(
+            f"Cannot pad tensor from seq_len={current_seq_len} down to target_seq_len={target_seq_len}."
+        )
+    if current_seq_len == target_seq_len:
+        return tensor
+
+    pad_shape = list(tensor.shape)
+    pad_shape[1] = target_seq_len - current_seq_len
+    pad_tensor = torch.full(
+        pad_shape,
+        pad_value,
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    return torch.cat([tensor, pad_tensor], dim=1)
+
+
 def setup(
     master_config: MasterConfig,
     tokenizer: TokenizerType,
@@ -462,6 +492,7 @@ def setup(
     loss_config = cast(DistillationLossConfig, dict(master_config["loss_fn"]))
     distillation_config = master_config["distillation"]
     self_distillation = distillation_config.get("self_distillation", False)
+    aux_weight = float(distillation_config.get("aux_weight", 0.0))
     data_config = master_config["data"]
     logger_config = master_config["logger"]
     cluster_config = master_config["cluster"]
@@ -469,6 +500,18 @@ def setup(
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for distillation"
     )
+    if aux_weight < 0:
+        raise ValueError("distillation.aux_weight must be >= 0.")
+    if aux_weight > 0 and not self_distillation:
+        raise ValueError(
+            "distillation.aux_weight>0 requires distillation.self_distillation=true."
+        )
+    loss_fn_aux_weight = float(getattr(loss_fn, "aux_teacher_loss_weight", 0.0))
+    if aux_weight > 0 and loss_fn_aux_weight <= 0:
+        raise ValueError(
+            "distillation.aux_weight>0 requires loss_fn.aux_teacher_loss_weight>0. "
+            "Use setup(...) or pass a DistillationLossFn configured with aux_teacher_loss_weight."
+        )
 
     # Disallow SP + packing for dtensor path
     cfgs_to_check = [(policy_config, "student")]
@@ -724,15 +767,18 @@ def setup(
         teacher_policy.offload_after_refit()
 
     distillation_config["_tokenizer_alignment_enabled"] = use_tokenizer_alignment
-    if use_tokenizer_alignment:
+    use_uld_loss = bool(loss_config.get("use_uld_loss", False))
+    if use_tokenizer_alignment and not use_uld_loss:
         assert loss_config["kl_type"] == "forward", (
             "Tokenizer-mismatch distillation currently supports forward KL only. "
             "Please set loss_fn.kl_type=forward."
         )
-    loss_config["use_gold_hybrid"] = use_tokenizer_alignment
-    loss_config["unmatched_floor_logprob"] = distillation_config.get(
-        "tokenizer_alignment_unmatched_floor_logprob", -100.0
-    )
+    loss_config["use_gold_hybrid"] = use_tokenizer_alignment and (not use_uld_loss)
+    if use_tokenizer_alignment and (not use_uld_loss):
+        loss_config["unmatched_floor_logprob"] = distillation_config.get(
+            "tokenizer_alignment_unmatched_floor_logprob", -100.0
+        )
+    loss_config["aux_teacher_loss_weight"] = aux_weight
 
     # ==========================
     #    Student Generation Interface
@@ -890,10 +936,18 @@ def distillation_train(
     use_tokenizer_alignment = master_config["distillation"].get(
         "_tokenizer_alignment_enabled", False
     )
+    use_uld_loss = master_config["loss_fn"].get("use_uld_loss", False)
     self_distillation = master_config["distillation"].get("self_distillation", False)
+    aux_weight = float(master_config["distillation"].get("aux_weight", 0.0))
     gold_solution_key = master_config["distillation"].get(
         "gold_solution_key", "gold_solution"
     )
+    if aux_weight < 0:
+        raise ValueError("distillation.aux_weight must be >= 0.")
+    if aux_weight > 0 and not self_distillation:
+        raise ValueError(
+            "distillation.aux_weight>0 requires distillation.self_distillation=true."
+        )
     teacher_tokenizer: Optional[TokenizerType] = None
     tokenizer_alignment: Optional[TokenizerAlignment] = None
     if use_tokenizer_alignment:
@@ -1062,6 +1116,14 @@ def distillation_train(
                 print("▶ Computing teacher logprobs...", flush=True)
                 with timer.time("teacher_logprob_inference"):
                     teacher_topk: BatchedDataDict[Any]
+                    teacher_topk_k = master_config["distillation"]["topk_logits_k"]
+                    if use_uld_loss:
+                        if use_tokenizer_alignment and (not self_distillation):
+                            assert teacher_tokenizer is not None
+                            teacher_topk_k = len(teacher_tokenizer)
+                        else:
+                            teacher_topk_k = len(tokenizer)
+
                     if self_distillation:
                         (
                             self_teacher_train_data,
@@ -1077,18 +1139,250 @@ def distillation_train(
                         )
                         teacher_topk = teacher_for_logits.get_topk_logits(
                             self_teacher_train_data,
-                            k=master_config["distillation"]["topk_logits_k"],
+                            k=teacher_topk_k,
                             timer=timer,
                         )
+                        if (
+                            use_uld_loss
+                            and teacher_topk["topk_logits"].shape[-1] != teacher_topk_k
+                        ):
+                            raise ValueError(
+                                "ULD loss requires full-vocab teacher support. "
+                                f"Expected k={teacher_topk_k}, got "
+                                f"{teacher_topk['topk_logits'].shape[-1]}."
+                            )
                         (
-                            train_data["teacher_topk_logits"],
-                            train_data["teacher_topk_indices"],
+                            aligned_teacher_topk_logits,
+                            aligned_teacher_topk_indices,
                         ) = _align_self_teacher_topk_to_train_mask(
                             teacher_topk_logits=teacher_topk["topk_logits"],
                             teacher_topk_indices=teacher_topk["topk_indices"],
                             self_teacher_token_mask=self_teacher_token_mask,
                             train_token_mask=train_data["token_mask"],
                         )
+
+                        if aux_weight > 0:
+                            required_train_keys = {
+                                "input_ids",
+                                "input_lengths",
+                                "token_mask",
+                                "sample_mask",
+                            }
+                            required_teacher_keys = {"input_ids", "input_lengths"}
+                            unexpected_train_keys = sorted(
+                                [k for k in train_data.keys() if k not in required_train_keys]
+                            )
+                            unexpected_teacher_keys = sorted(
+                                [
+                                    k
+                                    for k in self_teacher_train_data.keys()
+                                    if k not in required_teacher_keys
+                                ]
+                            )
+                            if unexpected_train_keys or unexpected_teacher_keys:
+                                raise NotImplementedError(
+                                    "distillation.aux_weight>0 currently supports text-only self-distillation batches. "
+                                    f"Unexpected student keys={unexpected_train_keys}, "
+                                    f"teacher keys={unexpected_teacher_keys}."
+                                )
+
+                            if "total_reward" not in repeated_batch:
+                                raise ValueError(
+                                    "distillation.aux_weight>0 requires rollout batch field "
+                                    "'total_reward' for verification rewards."
+                                )
+
+                            raw_rewards = repeated_batch["total_reward"]
+                            rewards = (
+                                raw_rewards
+                                if torch.is_tensor(raw_rewards)
+                                else torch.as_tensor(raw_rewards)
+                            ).to(dtype=torch.float32)
+
+                            student_sample_mask = cast(torch.Tensor, train_data["sample_mask"])
+                            if rewards.ndim != 1 or rewards.shape[0] != student_sample_mask.shape[0]:
+                                raise ValueError(
+                                    "distillation.aux_weight>0 requires total_reward shape "
+                                    f"[B]. Got rewards shape={tuple(rewards.shape)} and "
+                                    f"batch size={int(student_sample_mask.shape[0])}."
+                                )
+
+                            rewards_is_binary = (rewards == 0) | (rewards == 1)
+                            if not torch.all(rewards_is_binary):
+                                bad_values = rewards[~rewards_is_binary][:8].tolist()
+                                raise ValueError(
+                                    "distillation.aux_weight>0 currently supports only binary "
+                                    f"verification rewards in total_reward. Found values={bad_values}."
+                                )
+
+                            student_input_ids = cast(torch.Tensor, train_data["input_ids"])
+                            student_input_lengths = cast(
+                                torch.Tensor, train_data["input_lengths"]
+                            )
+                            student_token_mask = cast(torch.Tensor, train_data["token_mask"])
+                            teacher_input_ids = cast(
+                                torch.Tensor, self_teacher_train_data["input_ids"]
+                            )
+                            teacher_input_lengths = cast(
+                                torch.Tensor, self_teacher_train_data["input_lengths"]
+                            )
+                            target_seq_len = max(
+                                int(student_input_ids.shape[1]),
+                                int(teacher_input_ids.shape[1]),
+                            )
+
+                            student_input_ids = _pad_sequence_tensor_to_length(
+                                student_input_ids, target_seq_len, tokenizer.pad_token_id
+                            )
+                            teacher_input_ids = _pad_sequence_tensor_to_length(
+                                teacher_input_ids, target_seq_len, tokenizer.pad_token_id
+                            )
+                            student_token_mask = _pad_sequence_tensor_to_length(
+                                student_token_mask, target_seq_len, 0
+                            )
+                            self_teacher_token_mask = _pad_sequence_tensor_to_length(
+                                self_teacher_token_mask, target_seq_len, 0
+                            )
+
+                            teacher_sample_mask = torch.zeros_like(student_sample_mask)
+                            pair_ids = torch.arange(
+                                student_sample_mask.shape[0], dtype=torch.int64
+                            )
+                            pair_is_teacher = torch.cat(
+                                [
+                                    torch.zeros_like(pair_ids),
+                                    torch.ones_like(pair_ids),
+                                ],
+                                dim=0,
+                            )
+                            pair_rewards = torch.cat([rewards, rewards], dim=0)
+                            pair_weights = torch.cat(
+                                [
+                                    student_sample_mask.to(torch.float32),
+                                    student_sample_mask.to(torch.float32),
+                                ],
+                                dim=0,
+                            )
+
+                            train_data = BatchedDataDict[DistillationLossDataDict](
+                                {
+                                    "input_ids": torch.cat(
+                                        [student_input_ids, teacher_input_ids], dim=0
+                                    ),
+                                    "input_lengths": torch.cat(
+                                        [student_input_lengths, teacher_input_lengths], dim=0
+                                    ),
+                                    "token_mask": torch.cat(
+                                        [student_token_mask, self_teacher_token_mask], dim=0
+                                    ),
+                                    "sample_mask": torch.cat(
+                                        [student_sample_mask, teacher_sample_mask], dim=0
+                                    ),
+                                    "aux_pair_id": torch.cat([pair_ids, pair_ids], dim=0),
+                                    "aux_is_teacher": pair_is_teacher,
+                                    "aux_pair_reward": pair_rewards,
+                                    "aux_pair_weight": pair_weights,
+                                }
+                            )
+
+                            topk_device = train_data["input_ids"].device
+                            aligned_teacher_topk_logits = aligned_teacher_topk_logits.to(
+                                topk_device
+                            )
+                            aligned_teacher_topk_indices = aligned_teacher_topk_indices.to(
+                                topk_device
+                            )
+                            topk_k = aligned_teacher_topk_logits.shape[-1]
+                            combined_seq_len = int(train_data["input_ids"].shape[1])
+
+                            padded_student_topk_logits = _pad_sequence_tensor_to_length(
+                                aligned_teacher_topk_logits, combined_seq_len, 0
+                            )
+                            padded_student_topk_indices = _pad_sequence_tensor_to_length(
+                                aligned_teacher_topk_indices, combined_seq_len, 0
+                            )
+
+                            combined_topk_logits = torch.zeros(
+                                (train_data.size, combined_seq_len, topk_k),
+                                dtype=padded_student_topk_logits.dtype,
+                                device=padded_student_topk_logits.device,
+                            )
+                            combined_topk_indices = torch.zeros(
+                                (train_data.size, combined_seq_len, topk_k),
+                                dtype=padded_student_topk_indices.dtype,
+                                device=padded_student_topk_indices.device,
+                            )
+                            combined_topk_logits[: padded_student_topk_logits.shape[0]] = (
+                                padded_student_topk_logits
+                            )
+                            combined_topk_indices[
+                                : padded_student_topk_indices.shape[0]
+                            ] = padded_student_topk_indices
+                            train_data["teacher_topk_logits"] = combined_topk_logits
+                            train_data["teacher_topk_indices"] = combined_topk_indices
+
+                            if use_uld_loss:
+                                aligned_teacher_topk_probs = torch.softmax(
+                                    aligned_teacher_topk_logits.to(torch.float32),
+                                    dim=-1,
+                                )
+                                aligned_teacher_fallback_indices = (
+                                    aligned_teacher_topk_indices[..., 0]
+                                )
+                                padded_student_topk_probs = _pad_sequence_tensor_to_length(
+                                    aligned_teacher_topk_probs, combined_seq_len, 0
+                                )
+                                padded_student_fallback_indices = (
+                                    _pad_sequence_tensor_to_length(
+                                        aligned_teacher_fallback_indices,
+                                        combined_seq_len,
+                                        0,
+                                    )
+                                )
+                                combined_topk_probs = torch.zeros(
+                                    (train_data.size, combined_seq_len, topk_k),
+                                    dtype=padded_student_topk_probs.dtype,
+                                    device=padded_student_topk_probs.device,
+                                )
+                                combined_fallback_indices = torch.zeros(
+                                    (train_data.size, combined_seq_len),
+                                    dtype=padded_student_fallback_indices.dtype,
+                                    device=padded_student_fallback_indices.device,
+                                )
+                                combined_topk_probs[
+                                    : padded_student_topk_probs.shape[0]
+                                ] = padded_student_topk_probs
+                                combined_topk_probs[
+                                    padded_student_topk_probs.shape[0] :, :, 0
+                                ] = 1.0
+                                combined_fallback_indices[
+                                    : padded_student_fallback_indices.shape[0]
+                                ] = padded_student_fallback_indices
+                                train_data["teacher_topk_probs"] = combined_topk_probs
+                                train_data["teacher_fallback_indices"] = (
+                                    combined_fallback_indices
+                                )
+
+                            permutation = torch.randperm(train_data.size)
+                            train_data = cast(
+                                BatchedDataDict[DistillationLossDataDict],
+                                train_data.select_indices(permutation),
+                            )
+                        else:
+                            train_data["teacher_topk_logits"] = (
+                                aligned_teacher_topk_logits
+                            )
+                            train_data["teacher_topk_indices"] = (
+                                aligned_teacher_topk_indices
+                            )
+                            if use_uld_loss:
+                                train_data["teacher_topk_probs"] = torch.softmax(
+                                    train_data["teacher_topk_logits"].to(torch.float32),
+                                    dim=-1,
+                                )
+                                train_data["teacher_fallback_indices"] = train_data[
+                                    "teacher_topk_indices"
+                                ][..., 0]
                     else:
                         teacher_train_data: BatchedDataDict[Any]
                         if use_tokenizer_alignment:
@@ -1106,27 +1400,74 @@ def distillation_train(
 
                         teacher_topk = teacher_for_logits.get_topk_logits(
                             teacher_train_data,
-                            k=master_config["distillation"]["topk_logits_k"],
+                            k=teacher_topk_k,
                             timer=timer,
                         )
+                        if (
+                            use_uld_loss
+                            and teacher_topk["topk_logits"].shape[-1] != teacher_topk_k
+                        ):
+                            raise ValueError(
+                                "ULD loss requires full-vocab teacher support. "
+                                f"Expected k={teacher_topk_k}, got "
+                                f"{teacher_topk['topk_logits'].shape[-1]}."
+                            )
                         if use_tokenizer_alignment:
                             assert tokenizer_alignment is not None
-                            aligned_teacher_topk = tokenizer_alignment.project_teacher_topk(
-                                teacher_topk_logits=teacher_topk["topk_logits"],
-                                teacher_topk_indices=teacher_topk["topk_indices"],
-                            )
-                            train_data["teacher_topk_logits"] = teacher_topk[
-                                "topk_logits"
-                            ]
-                            train_data["teacher_topk_indices"] = aligned_teacher_topk[
-                                "topk_indices"
-                            ]
-                            train_data["teacher_topk_probs"] = aligned_teacher_topk[
-                                "topk_probs"
-                            ]
-                            train_data["teacher_unmatched_prob"] = aligned_teacher_topk[
-                                "unmatched_prob"
-                            ]
+                            if use_uld_loss:
+                                if (
+                                    teacher_topk["topk_logits"].shape[1]
+                                    != train_data["input_ids"].shape[1]
+                                ):
+                                    raise ValueError(
+                                        "Tokenizer-mismatch ULD currently requires "
+                                        "teacher/student sequence lengths to match. "
+                                        f"Got teacher={teacher_topk['topk_logits'].shape[1]} "
+                                        f"and student={train_data['input_ids'].shape[1]}."
+                                    )
+                                aligned_teacher_topk_uld = (
+                                    tokenizer_alignment.project_teacher_topk_for_uld(
+                                        teacher_topk_logits=teacher_topk["topk_logits"],
+                                        teacher_topk_indices=teacher_topk[
+                                            "topk_indices"
+                                        ],
+                                    )
+                                )
+                                train_data["teacher_topk_logits"] = teacher_topk[
+                                    "topk_logits"
+                                ]
+                                train_data["teacher_topk_indices"] = (
+                                    aligned_teacher_topk_uld["mapped_indices"]
+                                )
+                                train_data["teacher_topk_probs"] = (
+                                    aligned_teacher_topk_uld["topk_probs"]
+                                )
+                                train_data["teacher_fallback_indices"] = (
+                                    aligned_teacher_topk_uld["fallback_indices"]
+                                )
+                            else:
+                                aligned_teacher_topk = (
+                                    tokenizer_alignment.project_teacher_topk(
+                                        teacher_topk_logits=teacher_topk[
+                                            "topk_logits"
+                                        ],
+                                        teacher_topk_indices=teacher_topk[
+                                            "topk_indices"
+                                        ],
+                                    )
+                                )
+                                train_data["teacher_topk_logits"] = teacher_topk[
+                                    "topk_logits"
+                                ]
+                                train_data["teacher_topk_indices"] = (
+                                    aligned_teacher_topk["topk_indices"]
+                                )
+                                train_data["teacher_topk_probs"] = (
+                                    aligned_teacher_topk["topk_probs"]
+                                )
+                                train_data["teacher_unmatched_prob"] = (
+                                    aligned_teacher_topk["unmatched_prob"]
+                                )
                         else:
                             train_data["teacher_topk_logits"] = teacher_topk[
                                 "topk_logits"
@@ -1134,6 +1475,14 @@ def distillation_train(
                             train_data["teacher_topk_indices"] = teacher_topk[
                                 "topk_indices"
                             ]
+                            if use_uld_loss:
+                                train_data["teacher_topk_probs"] = torch.softmax(
+                                    teacher_topk["topk_logits"].to(torch.float32),
+                                    dim=-1,
+                                )
+                                train_data["teacher_fallback_indices"] = teacher_topk[
+                                    "topk_indices"
+                                ][..., 0]
 
                 print("▶ Preparing for training...", flush=True)
                 with timer.time("training_prep"):

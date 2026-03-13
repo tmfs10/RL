@@ -1022,8 +1022,14 @@ class DistillationLossConfig(TypedDict):
     kl_type: str
     mixed_kl_weight: float
     zero_outside_topk: bool
+    use_uld_loss: NotRequired[bool]
+    use_extended_uld: NotRequired[bool]
+    uld_use_hybrid_loss: NotRequired[bool]
+    cross_entropy_weight: NotRequired[float]
+    distillation_weight: NotRequired[float]
     use_gold_hybrid: NotRequired[bool]
     unmatched_floor_logprob: NotRequired[float]
+    aux_teacher_loss_weight: NotRequired[float]
 
 
 class DistillationLossDataDict(TypedDict):
@@ -1034,7 +1040,12 @@ class DistillationLossDataDict(TypedDict):
     teacher_topk_logits: torch.Tensor
     teacher_topk_indices: torch.Tensor
     teacher_topk_probs: NotRequired[torch.Tensor]
+    teacher_fallback_indices: NotRequired[torch.Tensor]
     teacher_unmatched_prob: NotRequired[torch.Tensor]
+    aux_pair_id: NotRequired[torch.Tensor]
+    aux_is_teacher: NotRequired[torch.Tensor]
+    aux_pair_reward: NotRequired[torch.Tensor]
+    aux_pair_weight: NotRequired[torch.Tensor]
 
 
 class DistillationLossFn(LossFunction):
@@ -1044,14 +1055,422 @@ class DistillationLossFn(LossFunction):
         self.kl_type = cfg["kl_type"]
         self.mixed_kl_weight = cfg["mixed_kl_weight"]
         self.zero_outside_topk = cfg["zero_outside_topk"]
+        self.use_uld_loss = cfg.get("use_uld_loss", False)
+        self.use_extended_uld = cfg.get("use_extended_uld", False)
+        self.uld_use_hybrid_loss = cfg.get("uld_use_hybrid_loss", False)
+        self.cross_entropy_weight = cfg.get("cross_entropy_weight", 1.0)
+        self.distillation_weight = cfg.get("distillation_weight", 1.0)
         self.use_gold_hybrid = cfg.get("use_gold_hybrid", False)
         self.log_infinitesimal = cfg.get("unmatched_floor_logprob", -100.0)
+        self.aux_teacher_loss_weight = cfg.get("aux_teacher_loss_weight", 0.0)
         self.loss_type = LossType.TOKEN_LEVEL
 
         assert self.kl_type in ["forward", "reverse", "mixed"], "Invalid KL type"
         assert self.mixed_kl_weight >= 0 and self.mixed_kl_weight <= 1, (
             "Invalid mixed KL weight"
         )
+        assert self.cross_entropy_weight >= 0, "cross_entropy_weight must be >= 0"
+        assert self.distillation_weight >= 0, "distillation_weight must be >= 0"
+        assert self.aux_teacher_loss_weight >= 0, "aux_teacher_loss_weight must be >= 0"
+
+    def _compute_pairwise_kl(
+        self,
+        teacher_logprobs: torch.Tensor,
+        student_logprobs: torch.Tensor,
+    ) -> torch.Tensor:
+        teacher_probs = teacher_logprobs.exp()
+        student_probs = student_logprobs.exp()
+        kl_forward = torch.sum(
+            teacher_probs * (teacher_logprobs - student_logprobs), dim=-1
+        )
+        if self.kl_type == "forward":
+            return kl_forward
+
+        kl_reverse = torch.sum(
+            student_probs * (student_logprobs - teacher_logprobs), dim=-1
+        )
+        if self.kl_type == "reverse":
+            return kl_reverse
+        return self.mixed_kl_weight * kl_forward + (1.0 - self.mixed_kl_weight) * kl_reverse
+
+    def _compute_aux_teacher_loss(
+        self,
+        next_token_logits: torch.Tensor,
+        data: DistillationLossDataDict,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        required_aux_keys = [
+            "aux_pair_id",
+            "aux_is_teacher",
+            "aux_pair_reward",
+            "aux_pair_weight",
+            "token_mask",
+        ]
+        missing_aux_keys = [k for k in required_aux_keys if k not in data]
+        if missing_aux_keys:
+            raise ValueError(
+                "aux_teacher_loss_weight>0 requires aux metadata fields. "
+                f"Missing keys={missing_aux_keys}."
+            )
+
+        aux_pair_id = data["aux_pair_id"].to(device=next_token_logits.device)
+        aux_is_teacher = data["aux_is_teacher"].to(device=next_token_logits.device)
+        aux_pair_reward = data["aux_pair_reward"].to(
+            device=next_token_logits.device, dtype=torch.float32
+        )
+        aux_pair_weight = data["aux_pair_weight"].to(
+            device=next_token_logits.device, dtype=torch.float32
+        )
+        token_mask = data["token_mask"][:, 1:].to(device=next_token_logits.device)
+        next_token_logprobs = torch.nn.functional.log_softmax(
+            next_token_logits[:, :-1].to(torch.float32), dim=-1
+        )
+
+        if aux_pair_id.ndim != 1 or aux_is_teacher.ndim != 1:
+            raise ValueError(
+                "Aux metadata tensors must be rank-1: "
+                f"aux_pair_id.ndim={aux_pair_id.ndim}, aux_is_teacher.ndim={aux_is_teacher.ndim}."
+            )
+        if aux_pair_reward.ndim != 1 or aux_pair_weight.ndim != 1:
+            raise ValueError(
+                "Aux reward/weight tensors must be rank-1: "
+                f"aux_pair_reward.ndim={aux_pair_reward.ndim}, "
+                f"aux_pair_weight.ndim={aux_pair_weight.ndim}."
+            )
+        batch_size = int(next_token_logits.shape[0])
+        if not (
+            aux_pair_id.shape[0]
+            == aux_is_teacher.shape[0]
+            == aux_pair_reward.shape[0]
+            == aux_pair_weight.shape[0]
+            == batch_size
+        ):
+            raise ValueError(
+                "Aux metadata must have one entry per batch row. "
+                f"Got batch_size={batch_size}, "
+                f"pair_id={aux_pair_id.shape[0]}, is_teacher={aux_is_teacher.shape[0]}, "
+                f"reward={aux_pair_reward.shape[0]}, weight={aux_pair_weight.shape[0]}."
+            )
+
+        rewards_are_binary = (aux_pair_reward == 0) | (aux_pair_reward == 1)
+        if not torch.all(rewards_are_binary):
+            invalid_rewards = aux_pair_reward[~rewards_are_binary][:8].tolist()
+            raise ValueError(
+                "Aux teacher loss currently supports binary rewards only. "
+                f"Invalid reward values={invalid_rewards}."
+            )
+
+        pair_ids = torch.unique(aux_pair_id)
+        if pair_ids.numel() == 0:
+            raise ValueError("Aux teacher loss requires at least one pair.")
+
+        pair_losses: list[torch.Tensor] = []
+        pair_weights: list[torch.Tensor] = []
+        num_positive_pairs = 0
+        num_negative_pairs = 0
+
+        for pair_id in pair_ids.tolist():
+            pair_rows = torch.where(aux_pair_id == pair_id)[0]
+            if pair_rows.numel() != 2:
+                raise ValueError(
+                    f"Aux pair_id={pair_id} must map to exactly 2 rows; got {pair_rows.numel()}."
+                )
+            teacher_rows = pair_rows[aux_is_teacher[pair_rows] == 1]
+            student_rows = pair_rows[aux_is_teacher[pair_rows] == 0]
+            if teacher_rows.numel() != 1 or student_rows.numel() != 1:
+                raise ValueError(
+                    f"Aux pair_id={pair_id} must have one teacher row and one student row. "
+                    f"Got teacher_rows={teacher_rows.numel()}, student_rows={student_rows.numel()}."
+                )
+
+            teacher_idx = int(teacher_rows.item())
+            student_idx = int(student_rows.item())
+
+            pair_reward_student = aux_pair_reward[student_idx]
+            pair_reward_teacher = aux_pair_reward[teacher_idx]
+            if pair_reward_student != pair_reward_teacher:
+                raise ValueError(
+                    f"Aux pair_id={pair_id} has mismatched rewards: "
+                    f"student={float(pair_reward_student.item())}, "
+                    f"teacher={float(pair_reward_teacher.item())}."
+                )
+
+            pair_weight_student = aux_pair_weight[student_idx]
+            pair_weight_teacher = aux_pair_weight[teacher_idx]
+            if not torch.isclose(
+                pair_weight_student,
+                pair_weight_teacher,
+                rtol=1e-6,
+                atol=1e-8,
+            ):
+                raise ValueError(
+                    f"Aux pair_id={pair_id} has mismatched weights: "
+                    f"student={float(pair_weight_student.item())}, "
+                    f"teacher={float(pair_weight_teacher.item())}."
+                )
+
+            student_response_mask = token_mask[student_idx] > 0
+            teacher_response_mask = token_mask[teacher_idx] > 0
+            student_token_count = int(student_response_mask.sum().item())
+            teacher_token_count = int(teacher_response_mask.sum().item())
+            if student_token_count != teacher_token_count:
+                raise ValueError(
+                    f"Aux pair_id={pair_id} has mismatched response-token counts: "
+                    f"student={student_token_count}, teacher={teacher_token_count}."
+                )
+            if student_token_count == 0:
+                raise ValueError(
+                    f"Aux pair_id={pair_id} has zero response tokens after masking."
+                )
+
+            student_response_logprobs = next_token_logprobs[student_idx][
+                student_response_mask
+            ]
+            teacher_response_logprobs = next_token_logprobs[teacher_idx][
+                teacher_response_mask
+            ]
+            per_token_pair_kl = self._compute_pairwise_kl(
+                teacher_logprobs=teacher_response_logprobs,
+                student_logprobs=student_response_logprobs,
+            )
+            pair_kl = per_token_pair_kl.mean()
+
+            reward_value = int(pair_reward_student.item())
+            if reward_value == 1:
+                signed_pair_loss = pair_kl
+                num_positive_pairs += 1
+            else:
+                signed_pair_loss = -pair_kl
+                num_negative_pairs += 1
+
+            pair_losses.append(signed_pair_loss)
+            pair_weights.append(pair_weight_student)
+
+        stacked_pair_losses = torch.stack(pair_losses)
+        stacked_pair_weights = torch.stack(pair_weights).to(stacked_pair_losses.dtype)
+        aux_loss = masked_mean(stacked_pair_losses, stacked_pair_weights)
+        aux_metrics = {
+            "aux_teacher_loss": float(aux_loss.item()),
+            "aux_teacher_num_pairs": float(len(pair_losses)),
+            "aux_teacher_num_positive_pairs": float(num_positive_pairs),
+            "aux_teacher_num_negative_pairs": float(num_negative_pairs),
+        }
+        return aux_loss, aux_metrics
+
+    def _maybe_add_aux_teacher_loss(
+        self,
+        base_loss: torch.Tensor,
+        base_metrics: dict[str, Any],
+        next_token_logits: torch.Tensor,
+        data: DistillationLossDataDict,
+        vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        if self.aux_teacher_loss_weight <= 0:
+            return base_loss, base_metrics
+
+        if vocab_parallel_group is not None or isinstance(
+            next_token_logits, torch.distributed.tensor.DTensor
+        ):
+            raise AssertionError(
+                "aux_teacher_loss_weight>0 currently requires non-sharded logits "
+                "(no TP vocab parallel / DTensor vocab sharding)."
+            )
+
+        aux_loss, aux_metrics = self._compute_aux_teacher_loss(next_token_logits, data)
+        total_loss = base_loss + self.aux_teacher_loss_weight * aux_loss
+        merged_metrics = dict(base_metrics)
+        merged_metrics.update(aux_metrics)
+        merged_metrics["base_loss"] = float(base_loss.item())
+        merged_metrics["loss"] = float(total_loss.item())
+        merged_metrics["aux_teacher_weight"] = float(self.aux_teacher_loss_weight)
+        return total_loss, merged_metrics
+
+    def _reduce_masked_token_loss(
+        self,
+        per_token_loss: torch.Tensor,
+        data: DistillationLossDataDict,
+        global_valid_toks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if "token_mask" not in data or "sample_mask" not in data:
+            mask = torch.ones_like(per_token_loss)
+            return per_token_loss.mean(), mask
+
+        token_mask = data["token_mask"][:, 1:].to(
+            device=per_token_loss.device, dtype=per_token_loss.dtype
+        )
+        sample_mask = data["sample_mask"].to(
+            device=per_token_loss.device, dtype=per_token_loss.dtype
+        )
+
+        max_len = per_token_loss.shape[1]
+        token_mask = token_mask[:, :max_len]
+        mask = token_mask * sample_mask.unsqueeze(-1)
+        reduced = masked_mean(
+            per_token_loss,
+            mask,
+            global_normalization_factor=global_valid_toks,
+        )
+        return reduced, mask
+
+    def _compute_uld_loss(
+        self,
+        next_token_logits: torch.Tensor,
+        data: DistillationLossDataDict,
+        global_valid_toks: torch.Tensor,
+        vocab_parallel_group: Optional[torch.distributed.ProcessGroup],
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        if vocab_parallel_group is not None or isinstance(
+            next_token_logits, torch.distributed.tensor.DTensor
+        ):
+            raise AssertionError(
+                "use_uld_loss=true currently requires non-sharded logits "
+                "(no TP vocab parallel / DTensor vocab sharding)."
+            )
+
+        teacher_topk_indices = data["teacher_topk_indices"]
+        teacher_topk_probs = data.get("teacher_topk_probs", None)
+        if teacher_topk_probs is None:
+            teacher_topk_probs = torch.softmax(
+                data["teacher_topk_logits"].to(torch.float32), dim=-1
+            )
+
+        teacher_fallback_indices = data.get("teacher_fallback_indices", None)
+        if teacher_fallback_indices is None:
+            teacher_fallback_indices = teacher_topk_indices[..., 0]
+
+        student_next_logits = next_token_logits[:, :-1].to(torch.float32)
+        student_probs = torch.softmax(student_next_logits, dim=-1)
+        vocab_size = int(student_probs.shape[-1])
+
+        teacher_topk_probs = teacher_topk_probs.to(
+            device=student_probs.device, dtype=student_probs.dtype
+        )
+        teacher_topk_indices = teacher_topk_indices.to(student_probs.device)
+        teacher_fallback_indices = teacher_fallback_indices.to(student_probs.device)
+
+        if teacher_topk_probs.shape[:2] != teacher_topk_indices.shape[:2]:
+            raise ValueError(
+                "teacher_topk_probs and teacher_topk_indices must have matching "
+                "batch/sequence shapes for ULD."
+            )
+        if teacher_topk_probs.shape[0] != student_probs.shape[0]:
+            raise ValueError(
+                "Teacher/student batch size mismatch for ULD loss: "
+                f"{teacher_topk_probs.shape[0]} vs {student_probs.shape[0]}."
+            )
+        expected_teacher_seq_len = int(data["input_ids"].shape[1])
+        if teacher_topk_probs.shape[1] != expected_teacher_seq_len:
+            raise ValueError(
+                "Teacher/student sequence length mismatch for ULD loss: "
+                f"teacher={teacher_topk_probs.shape[1]} vs "
+                f"student={expected_teacher_seq_len}. "
+                "Use matching sequence tokenization/alignment."
+            )
+
+        seq_len = expected_teacher_seq_len - 1
+        if student_probs.shape[1] != seq_len:
+            raise ValueError(
+                "Unexpected student next-token length in ULD loss: "
+                f"{student_probs.shape[1]} vs expected {seq_len}."
+            )
+
+        teacher_probs = teacher_topk_probs[:, :-1, :]
+        teacher_indices = teacher_topk_indices[:, :-1, :]
+        teacher_fallback = teacher_fallback_indices[:, :-1].clamp(
+            min=0, max=vocab_size - 1
+        )
+
+        teacher_mass = teacher_probs.sum(dim=-1)
+        max_mass_error = torch.max(torch.abs(teacher_mass - 1.0)).item()
+        if max_mass_error > 1e-4:
+            raise ValueError(
+                "use_uld_loss=true requires full-vocab teacher support. "
+                f"Observed max probability-mass error {max_mass_error:.3e}. "
+                "Increase distillation top-k to teacher vocab size."
+            )
+
+        matched_mask = teacher_indices >= 0
+        safe_teacher_indices = teacher_indices.clamp(min=0, max=vocab_size - 1)
+
+        teacher_projected = torch.zeros(
+            (student_probs.shape[0], seq_len, vocab_size),
+            device=student_probs.device,
+            dtype=student_probs.dtype,
+        )
+        matched_teacher_probs = teacher_probs * matched_mask.to(student_probs.dtype)
+        teacher_projected.scatter_add_(-1, safe_teacher_indices, matched_teacher_probs)
+
+        unmatched_teacher_probs = teacher_probs * (~matched_mask).to(student_probs.dtype)
+
+        if self.use_extended_uld:
+            unmatched_sorted = torch.sort(
+                unmatched_teacher_probs, dim=-1, descending=True
+            ).values
+            max_unmatched = int((~matched_mask).sum(dim=-1).max().item())
+            if max_unmatched > 0:
+                unmatched_sorted = unmatched_sorted[..., :max_unmatched]
+                student_extended = torch.cat(
+                    [
+                        student_probs,
+                        torch.zeros(
+                            student_probs.shape[0],
+                            student_probs.shape[1],
+                            max_unmatched,
+                            device=student_probs.device,
+                            dtype=student_probs.dtype,
+                        ),
+                    ],
+                    dim=-1,
+                )
+                teacher_extended = torch.cat(
+                    [teacher_projected, unmatched_sorted], dim=-1
+                )
+            else:
+                student_extended = student_probs
+                teacher_extended = teacher_projected
+        else:
+            unmatched_mass = unmatched_teacher_probs.sum(dim=-1)
+            teacher_projected.scatter_add_(
+                -1, teacher_fallback.unsqueeze(-1), unmatched_mass.unsqueeze(-1)
+            )
+            student_extended = student_probs
+            teacher_extended = teacher_projected
+
+        student_sorted = torch.sort(student_extended, dim=-1, descending=True).values
+        teacher_sorted = torch.sort(teacher_extended, dim=-1, descending=True).values
+        per_token_uld = torch.abs(student_sorted - teacher_sorted).sum(dim=-1)
+
+        uld_loss, mask = self._reduce_masked_token_loss(
+            per_token_uld, data, global_valid_toks
+        )
+
+        if self.uld_use_hybrid_loss:
+            labels = data["input_ids"][:, 1 : 1 + seq_len].to(student_next_logits.device)
+            ce_per_token = torch.nn.functional.cross_entropy(
+                student_next_logits[:, :seq_len, :].reshape(-1, vocab_size),
+                labels.reshape(-1),
+                reduction="none",
+            ).reshape(student_next_logits.shape[0], seq_len)
+            ce_loss = masked_mean(
+                ce_per_token,
+                mask,
+                global_normalization_factor=global_valid_toks,
+            )
+            total_loss = (
+                self.distillation_weight * uld_loss
+                + self.cross_entropy_weight * ce_loss
+            )
+            return total_loss, {
+                "loss": float(total_loss.item()),
+                "uld_loss": float(uld_loss.item()),
+                "ce_loss": float(ce_loss.item()),
+                "num_valid_samples": int(data["input_ids"].shape[0]),
+            }
+
+        return uld_loss, {
+            "loss": float(uld_loss.item()),
+            "uld_loss": float(uld_loss.item()),
+            "num_valid_samples": int(data["input_ids"].shape[0]),
+        }
 
     def __call__(
         self,
@@ -1067,6 +1486,21 @@ class DistillationLossFn(LossFunction):
         # Basic shapes
         input_ids = data["input_ids"]
         batch_size = input_ids.shape[0]
+
+        if self.use_uld_loss:
+            base_loss, base_metrics = self._compute_uld_loss(
+                next_token_logits=next_token_logits,
+                data=data,
+                global_valid_toks=global_valid_toks,
+                vocab_parallel_group=vocab_parallel_group,
+            )
+            return self._maybe_add_aux_teacher_loss(
+                base_loss=base_loss,
+                base_metrics=base_metrics,
+                next_token_logits=next_token_logits,
+                data=data,
+                vocab_parallel_group=vocab_parallel_group,
+            )
 
         # CP support: get CP group and size
         cp_group = context_parallel_group
@@ -1386,4 +1820,10 @@ class DistillationLossFn(LossFunction):
             "num_valid_samples": int(batch_size),
         }
 
-        return kl_loss, metrics
+        return self._maybe_add_aux_teacher_loss(
+            base_loss=kl_loss,
+            base_metrics=metrics,
+            next_token_logits=next_token_logits,
+            data=data,
+            vocab_parallel_group=vocab_parallel_group,
+        )

@@ -839,6 +839,105 @@ def test_setup_auto_alignment_requires_forward_kl(monkeypatch):
         distil_mod.setup(master_config, student_tokenizer, dataset, None)
 
 
+def test_setup_auto_alignment_with_uld_allows_non_forward_kl(monkeypatch):
+    from unittest.mock import MagicMock, patch
+
+    import nemo_rl.algorithms.distillation as distil_mod
+
+    master_config = {
+        "policy": {
+            "model_name": "student-model",
+            "tokenizer": {"name": "student-model"},
+            "generation": {
+                "backend": "vllm",
+                "colocated": {
+                    "enabled": True,
+                    "resources": {"gpus_per_node": None, "num_nodes": None},
+                },
+            },
+            "dtensor_cfg": {"enabled": False},
+        },
+        "teacher": {
+            "model_name": "teacher-model",
+            "tokenizer": {"name": "teacher-model"},
+            "dtensor_cfg": {"enabled": False},
+        },
+        "loss_fn": {
+            "kl_type": "mixed",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "use_uld_loss": True,
+        },
+        "distillation": {
+            "seed": 42,
+            "num_prompts_per_step": 1,
+            "max_num_epochs": 1,
+            "max_num_steps": 1,
+            "val_period": 0,
+            "val_at_start": False,
+            "val_at_end": False,
+            "topk_logits_k": 8,
+            "tokenizer_alignment_mode": "auto",
+        },
+        "data": {"shuffle": False},
+        "logger": {},
+        "checkpointing": {},
+        "cluster": {"num_nodes": 1, "gpus_per_node": 1},
+    }
+
+    student_tokenizer = MagicMock()
+    student_tokenizer.get_vocab.return_value = {"a": 0}
+    student_tokenizer.__len__.return_value = 1
+
+    teacher_tokenizer = MagicMock()
+    teacher_tokenizer.get_vocab.return_value = {"b": 0}
+    teacher_tokenizer.__len__.return_value = 1
+
+    dataset = MagicMock()
+    dataset.__len__ = MagicMock(return_value=1)
+
+    class DummyCluster:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def world_size(self):
+            return 1
+
+        def get_master_address_and_port(self):
+            return ("127.0.0.1", 12345)
+
+    class DummyVllmGeneration:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def finish_generation(self):
+            return None
+
+        def prepare_refit_info(self, *args, **kwargs):
+            return None
+
+    with (
+        patch.object(distil_mod, "RayVirtualCluster", DummyCluster),
+        patch.object(distil_mod, "Logger"),
+        patch.object(distil_mod, "CheckpointManager") as mock_ckpt_mgr,
+        patch.object(distil_mod, "StatefulDataLoader"),
+        patch.object(distil_mod, "Policy") as mock_policy,
+        patch.object(distil_mod, "VllmGeneration", DummyVllmGeneration),
+        patch.object(distil_mod, "get_tokenizer", return_value=teacher_tokenizer),
+        patch.object(distil_mod, "check_vocab_equality", side_effect=AssertionError),
+    ):
+        mock_ckpt_mgr.return_value.get_latest_checkpoint_path.return_value = None
+        policy_instance = MagicMock()
+        policy_instance.offload_after_refit.return_value = None
+        policy_instance.prepare_refit_info.return_value = {}
+        mock_policy.return_value = policy_instance
+
+        result = distil_mod.setup(master_config, student_tokenizer, dataset, None)
+
+    returned_master_config = result[-1]
+    assert returned_master_config["distillation"]["_tokenizer_alignment_enabled"]
+
+
 def test_self_distillation_uses_student_logits(monkeypatch, mock_components):
     """Self-distillation should compute teacher logits from the student policy."""
     mock_components["master_config"]["distillation"]["self_distillation"] = True
@@ -904,6 +1003,52 @@ def test_self_distillation_uses_student_logits(monkeypatch, mock_components):
     assert mock_components["teacher_policy"].get_topk_logits.call_count == 0
 
 
+def test_distillation_train_uld_uses_full_vocab_k(monkeypatch, mock_components):
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+    mock_components["master_config"]["loss_fn"]["use_uld_loss"] = True
+    mock_components["tokenizer"].__len__.return_value = 13
+
+    monkeypatch.setattr(distil_mod, "_should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(
+        distil_mod,
+        "run_multi_turn_rollout",
+        lambda *args, **kwargs: (
+            kwargs["input_batch"],
+            {"mean_gen_tokens_per_sample": 0.0},
+        ),
+    )
+
+    captured_k = {"value": None}
+
+    def _mock_topk(data, k, timer=None):
+        captured_k["value"] = k
+        bsz, seq_len = data["input_ids"].shape
+        return {
+            "topk_logits": torch.randn(bsz, seq_len, k),
+            "topk_indices": torch.randint(0, 16, (bsz, seq_len, k)),
+        }
+
+    mock_components["teacher_policy"].get_topk_logits.side_effect = _mock_topk
+
+    distillation_train(
+        mock_components["student_policy"],
+        mock_components["teacher_policy"],
+        mock_components["student_generation"],
+        mock_components["train_dataloader"],
+        mock_components["val_dataloader"],
+        mock_components["tokenizer"],
+        mock_components["loss_fn"],
+        mock_components["task_to_env"],
+        mock_components["val_task_to_env"],
+        mock_components["logger"],
+        mock_components["checkpointer"],
+        _default_distillation_save_state(),
+        mock_components["master_config"],
+    )
+
+    assert captured_k["value"] == 13
+
+
 def test_self_distillation_missing_gold_solution_raises(monkeypatch, mock_components):
     mock_components["master_config"]["distillation"]["self_distillation"] = True
     mock_components["master_config"]["distillation"]["gold_solution_key"] = (
@@ -947,6 +1092,194 @@ def test_self_distillation_missing_gold_solution_raises(monkeypatch, mock_compon
     mock_components["student_policy"].get_topk_logits.side_effect = _mock_topk
 
     with pytest.raises(ValueError, match="missing required key 'gold_solution'"):
+        distillation_train(
+            mock_components["student_policy"],
+            None,
+            mock_components["student_generation"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            mock_components["task_to_env"],
+            mock_components["val_task_to_env"],
+            mock_components["logger"],
+            mock_components["checkpointer"],
+            _default_distillation_save_state(),
+            mock_components["master_config"],
+        )
+
+
+def test_self_distillation_aux_weight_doubles_backward_rows(monkeypatch, mock_components):
+    mock_components["master_config"]["distillation"]["self_distillation"] = True
+    mock_components["master_config"]["distillation"]["gold_solution_key"] = (
+        "gold_solution"
+    )
+    mock_components["master_config"]["distillation"]["aux_weight"] = 0.25
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+    mock_components["loss_fn"] = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 0.25,
+        }
+    )
+
+    def _fake_rollout(
+        policy_generation,
+        input_batch,
+        tokenizer,
+        task_to_env,
+        max_seq_len,
+        max_rollout_turns,
+        greedy=False,
+    ):
+        for i, message_log in enumerate(input_batch["message_log"]):
+            generated_token_ids = torch.tensor([7, 8, 9], dtype=torch.int64)
+            message_log.append(
+                {
+                    "role": "assistant",
+                    "content": "generated answer",
+                    "token_ids": generated_token_ids,
+                    "generation_logprobs": torch.zeros(
+                        len(generated_token_ids), dtype=torch.float32
+                    ),
+                }
+            )
+            input_batch["extra_env_info"][i]["gold_solution"] = "42"
+        input_batch["total_reward"] = torch.tensor([1.0], dtype=torch.float32)
+        return input_batch, {"mean_gen_tokens_per_sample": 3.0}
+
+    monkeypatch.setattr(distil_mod, "_should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(distil_mod, "run_multi_turn_rollout", _fake_rollout)
+    monkeypatch.setattr(distil_mod.torch, "randperm", lambda n: torch.arange(n - 1, -1, -1))
+
+    topk_call_count = {"value": 0}
+
+    def _mock_topk(data, k, timer=None):
+        topk_call_count["value"] += 1
+        bsz, seq_len = data["input_ids"].shape
+        return {
+            "topk_logits": torch.randn(bsz, seq_len, k),
+            "topk_indices": torch.randint(0, 16, (bsz, seq_len, k)),
+        }
+
+    mock_components["student_policy"].get_topk_logits.side_effect = _mock_topk
+
+    distillation_train(
+        mock_components["student_policy"],
+        None,
+        mock_components["student_generation"],
+        mock_components["train_dataloader"],
+        mock_components["val_dataloader"],
+        mock_components["tokenizer"],
+        mock_components["loss_fn"],
+        mock_components["task_to_env"],
+        mock_components["val_task_to_env"],
+        mock_components["logger"],
+        mock_components["checkpointer"],
+        _default_distillation_save_state(),
+        mock_components["master_config"],
+    )
+
+    assert topk_call_count["value"] == 1
+    train_data = mock_components["student_policy"].train.call_args[0][0]
+    assert train_data["input_ids"].shape[0] == 2
+    assert "aux_pair_id" in train_data
+    assert "aux_is_teacher" in train_data
+    assert "aux_pair_reward" in train_data
+    assert "aux_pair_weight" in train_data
+    torch.testing.assert_close(
+        torch.sort(train_data["aux_pair_id"]).values,
+        torch.tensor([0, 0], dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        torch.sort(train_data["aux_is_teacher"]).values,
+        torch.tensor([0, 1], dtype=torch.int64),
+    )
+    # We patched randperm to reverse order, so row 0 should be the appended teacher row.
+    assert int(train_data["aux_is_teacher"][0].item()) == 1
+
+    teacher_rows = train_data["aux_is_teacher"] == 1
+    assert torch.all(train_data["sample_mask"][teacher_rows] == 0)
+    assert torch.all(train_data["teacher_topk_logits"][teacher_rows] == 0)
+
+
+def test_aux_weight_requires_self_distillation(mock_components):
+    mock_components["master_config"]["distillation"]["aux_weight"] = 0.1
+    mock_components["master_config"]["distillation"]["self_distillation"] = False
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+
+    with pytest.raises(
+        ValueError,
+        match="aux_weight>0 requires distillation.self_distillation=true",
+    ):
+        distillation_train(
+            mock_components["student_policy"],
+            mock_components["teacher_policy"],
+            mock_components["student_generation"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            mock_components["task_to_env"],
+            mock_components["val_task_to_env"],
+            mock_components["logger"],
+            mock_components["checkpointer"],
+            _default_distillation_save_state(),
+            mock_components["master_config"],
+        )
+
+
+def test_self_distillation_aux_weight_requires_binary_rewards(monkeypatch, mock_components):
+    mock_components["master_config"]["distillation"]["self_distillation"] = True
+    mock_components["master_config"]["distillation"]["gold_solution_key"] = (
+        "gold_solution"
+    )
+    mock_components["master_config"]["distillation"]["aux_weight"] = 0.1
+    mock_components["master_config"]["distillation"]["max_num_steps"] = 1
+    mock_components["loss_fn"] = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 0.1,
+        }
+    )
+
+    def _fake_rollout(
+        policy_generation,
+        input_batch,
+        tokenizer,
+        task_to_env,
+        max_seq_len,
+        max_rollout_turns,
+        greedy=False,
+    ):
+        for i, message_log in enumerate(input_batch["message_log"]):
+            generated_token_ids = torch.tensor([7, 8, 9], dtype=torch.int64)
+            message_log.append(
+                {
+                    "role": "assistant",
+                    "content": "generated answer",
+                    "token_ids": generated_token_ids,
+                    "generation_logprobs": torch.zeros(
+                        len(generated_token_ids), dtype=torch.float32
+                    ),
+                }
+            )
+            input_batch["extra_env_info"][i]["gold_solution"] = "42"
+        input_batch["total_reward"] = torch.tensor([0.5], dtype=torch.float32)
+        return input_batch, {"mean_gen_tokens_per_sample": 3.0}
+
+    monkeypatch.setattr(distil_mod, "_should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(distil_mod, "run_multi_turn_rollout", _fake_rollout)
+    mock_components["student_policy"].get_topk_logits.side_effect = lambda data, k, timer=None: {
+        "topk_logits": torch.randn(data["input_ids"].shape[0], data["input_ids"].shape[1], k),
+        "topk_indices": torch.randint(0, 16, (data["input_ids"].shape[0], data["input_ids"].shape[1], k)),
+    }
+
+    with pytest.raises(ValueError, match="binary verification rewards"):
         distillation_train(
             mock_components["student_policy"],
             None,

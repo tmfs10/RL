@@ -97,3 +97,38 @@ def test_project_teacher_topk_tracks_unmatched_mass():
 
     total_mass = projected["topk_probs"].sum(dim=-1) + projected["unmatched_prob"]
     assert torch.allclose(total_mass, torch.ones_like(total_mass))
+
+
+def test_project_teacher_topk_for_uld_outputs_fallback_indices():
+    teacher_tokenizer = SimpleTokenizer(
+        decode_map={0: "a", 1: "ab", 2: "<eos>"},
+        encode_map={"a": [0], "ab": [1], "<eos>": [2]},
+        eos_token_id=2,
+    )
+    student_tokenizer = SimpleTokenizer(
+        decode_map={0: "a", 1: "b", 2: "<eos>", 3: "ab"},
+        encode_map={
+            "a": [0],
+            "ab": [0, 1],  # multi-token in student tokenizer => unmatched
+            "<eos>": [2],
+        },
+        eos_token_id=2,
+    )
+
+    alignment = TokenizerAlignment(
+        student_tokenizer=student_tokenizer,
+        teacher_tokenizer=teacher_tokenizer,
+    )
+    teacher_topk_logits = torch.tensor([[[3.0, 1.0, 2.0]]], dtype=torch.float32)
+    teacher_topk_indices = torch.tensor([[[0, 1, 2]]], dtype=torch.int64)
+
+    projected = alignment.project_teacher_topk_for_uld(
+        teacher_topk_logits=teacher_topk_logits,
+        teacher_topk_indices=teacher_topk_indices,
+    )
+
+    assert projected["mapped_indices"].tolist() == [[[0, -1, 2]]]
+    assert projected["fallback_indices"].tolist() == [[0]]
+    assert torch.allclose(
+        projected["topk_probs"].sum(dim=-1), torch.ones((1, 1), dtype=torch.float32)
+    )

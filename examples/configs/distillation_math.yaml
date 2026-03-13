@@ -14,16 +14,23 @@ distillation:
     seed: 42
     self_distillation: false
     gold_solution_key: "gold_solution"
+    aux_weight: 0.0
     # "auto": enable tokenizer alignment when teacher/student tokenizers differ.
     # "legacy": require tokenizer/vocab equality (old behavior).
     tokenizer_alignment_mode: "auto"
-    # Floor log-probability for unmatched-mass correction in tokenizer-mismatch mode.
+    # Floor log-probability for unmatched-mass correction in tokenizer-mismatch KL mode.
     tokenizer_alignment_unmatched_floor_logprob: -100.0
 
 loss_fn:
     kl_type: "mixed" # forward, reverse, mixed
     mixed_kl_weight: 0.5 # when kl_type is "mixed", this is the weight of the forward KL
     zero_outside_topk: false # zero out the teacher logits outside the top k when calculate forward KL loss
+    # TRL GOLD mode (ULD). When false, use KL distillation above.
+    use_uld_loss: false
+    use_extended_uld: false
+    uld_use_hybrid_loss: false
+    cross_entropy_weight: 1.0
+    distillation_weight: 1.0
 
 checkpointing:
     enabled: true

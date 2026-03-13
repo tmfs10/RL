@@ -1905,17 +1905,30 @@ def test_distillation_loss_fn_initialization():
     assert loss_fn.kl_type == "forward"
     assert loss_fn.mixed_kl_weight == 0.5
     assert not loss_fn.zero_outside_topk
+    assert not loss_fn.use_uld_loss
 
     # Test with custom values
     custom_config = {
         "kl_type": "reverse",
         "mixed_kl_weight": 0.3,
         "zero_outside_topk": True,
+        "use_uld_loss": True,
+        "use_extended_uld": True,
+        "uld_use_hybrid_loss": True,
+        "cross_entropy_weight": 0.5,
+        "distillation_weight": 0.7,
+        "aux_teacher_loss_weight": 0.2,
     }
     loss_fn = DistillationLossFn(custom_config)
     assert loss_fn.kl_type == "reverse"
     assert loss_fn.mixed_kl_weight == 0.3
     assert loss_fn.zero_outside_topk
+    assert loss_fn.use_uld_loss
+    assert loss_fn.use_extended_uld
+    assert loss_fn.uld_use_hybrid_loss
+    assert loss_fn.cross_entropy_weight == 0.5
+    assert loss_fn.distillation_weight == 0.7
+    assert loss_fn.aux_teacher_loss_weight == 0.2
 
 
 def test_distillation_loss_fn_call():
@@ -1952,34 +1965,316 @@ def test_distillation_loss_fn_call():
         assert field in metrics
 
 
-def test_distillation_loss_gold_hybrid_forward():
-    """Test GOLD-style hybrid distillation path with unmatched mass."""
-    data, student_logits = setup_distillation_test_data()
+def test_distillation_loss_uld_matches_manual_sorted_l1():
+    if not torch.cuda.is_available():
+        pytest.skip("No GPU available")
 
-    teacher_probs = torch.softmax(data["teacher_topk_logits"], dim=-1)
-    # Keep 80% mass on matched support and route 20% to unmatched mass.
-    data["teacher_topk_probs"] = teacher_probs * 0.8
-    data["teacher_unmatched_prob"] = 1.0 - data["teacher_topk_probs"].sum(dim=-1)
+    device = "cuda"
+    student_logits = torch.stack(
+        [
+            torch.log(torch.tensor([0.4, 0.3, 0.2, 0.1], device=device)),
+            torch.log(torch.tensor([0.4, 0.3, 0.2, 0.1], device=device)),
+            torch.zeros(4, device=device),
+        ]
+    ).unsqueeze(0)
+    teacher_probs = torch.tensor(
+        [[
+            [0.1, 0.2, 0.3, 0.4],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.25, 0.25, 0.25, 0.25],
+        ]],
+        device=device,
+        dtype=torch.float32,
+    )
+    data = {
+        "input_ids": torch.tensor([[0, 1, 2]], device=device, dtype=torch.int64),
+        "input_lengths": torch.tensor([3], device=device),
+        "token_mask": torch.ones((1, 3), device=device),
+        "sample_mask": torch.ones(1, device=device),
+        "teacher_topk_logits": torch.zeros((1, 3, 4), device=device),
+        "teacher_topk_indices": torch.tensor(
+            [[[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]],
+            device=device,
+            dtype=torch.int64,
+        ),
+        "teacher_topk_probs": teacher_probs,
+        "teacher_fallback_indices": torch.zeros((1, 3), device=device, dtype=torch.int64),
+    }
 
     loss_fn = DistillationLossFn(
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
             "zero_outside_topk": False,
-            "use_gold_hybrid": True,
-            "unmatched_floor_logprob": -100.0,
+            "use_uld_loss": True,
+        }
+    )
+    loss, _ = loss_fn(
+        student_logits,
+        data,
+        global_valid_seqs=torch.tensor(1, device=device),
+        global_valid_toks=torch.tensor(2.0, device=device),
+    )
+    assert torch.allclose(loss, torch.tensor(0.2, device=device), atol=1e-6)
+
+
+def test_distillation_loss_extended_uld_appends_unmatched_mass():
+    if not torch.cuda.is_available():
+        pytest.skip("No GPU available")
+
+    device = "cuda"
+    student_logits = torch.stack(
+        [
+            torch.log(torch.tensor([0.6, 0.3, 0.1], device=device)),
+            torch.zeros(3, device=device),
+        ]
+    ).unsqueeze(0)
+    data = {
+        "input_ids": torch.tensor([[0, 2]], device=device, dtype=torch.int64),
+        "input_lengths": torch.tensor([2], device=device),
+        "token_mask": torch.ones((1, 2), device=device),
+        "sample_mask": torch.ones(1, device=device),
+        "teacher_topk_logits": torch.zeros((1, 2, 4), device=device),
+        "teacher_topk_indices": torch.tensor(
+            [[[0, 1, -1, -1], [0, 1, -1, -1]]],
+            device=device,
+            dtype=torch.int64,
+        ),
+        "teacher_topk_probs": torch.tensor(
+            [[[0.5, 0.2, 0.2, 0.1], [0.5, 0.2, 0.2, 0.1]]],
+            device=device,
+            dtype=torch.float32,
+        ),
+        "teacher_fallback_indices": torch.tensor([[0, 0]], device=device, dtype=torch.int64),
+    }
+
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "use_uld_loss": True,
+            "use_extended_uld": True,
+        }
+    )
+    loss, _ = loss_fn(
+        student_logits,
+        data,
+        global_valid_seqs=torch.tensor(1, device=device),
+        global_valid_toks=torch.tensor(1.0, device=device),
+    )
+    assert torch.allclose(loss, torch.tensor(0.4, device=device), atol=1e-6)
+
+
+def test_distillation_loss_uld_hybrid_adds_cross_entropy():
+    if not torch.cuda.is_available():
+        pytest.skip("No GPU available")
+
+    device = "cuda"
+    student_logits = torch.stack(
+        [
+            torch.log(torch.tensor([0.6, 0.3, 0.1], device=device)),
+            torch.zeros(3, device=device),
+        ]
+    ).unsqueeze(0)
+    data = {
+        "input_ids": torch.tensor([[0, 2]], device=device, dtype=torch.int64),
+        "input_lengths": torch.tensor([2], device=device),
+        "token_mask": torch.ones((1, 2), device=device),
+        "sample_mask": torch.ones(1, device=device),
+        "teacher_topk_logits": torch.zeros((1, 2, 4), device=device),
+        "teacher_topk_indices": torch.tensor(
+            [[[0, 1, -1, -1], [0, 1, -1, -1]]],
+            device=device,
+            dtype=torch.int64,
+        ),
+        "teacher_topk_probs": torch.tensor(
+            [[[0.5, 0.2, 0.2, 0.1], [0.5, 0.2, 0.2, 0.1]]],
+            device=device,
+            dtype=torch.float32,
+        ),
+        "teacher_fallback_indices": torch.tensor([[0, 0]], device=device, dtype=torch.int64),
+    }
+
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "use_uld_loss": True,
+            "use_extended_uld": True,
+            "uld_use_hybrid_loss": True,
+            "distillation_weight": 0.25,
+            "cross_entropy_weight": 0.75,
+        }
+    )
+    loss, metrics = loss_fn(
+        student_logits,
+        data,
+        global_valid_seqs=torch.tensor(1, device=device),
+        global_valid_toks=torch.tensor(1.0, device=device),
+    )
+
+    expected = 0.25 * 0.4 + 0.75 * (-torch.log(torch.tensor(0.1, device=device)))
+    assert torch.allclose(loss, expected, atol=1e-6)
+    assert "uld_loss" in metrics
+    assert "ce_loss" in metrics
+
+
+def _build_aux_distillation_data(
+    reward_value: float,
+    student_mask: torch.Tensor | None = None,
+    teacher_mask: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    device = "cpu"
+    student_probs = torch.tensor([0.8, 0.2], device=device)
+    teacher_probs = torch.tensor([0.6, 0.4], device=device)
+
+    next_token_logits = torch.stack(
+        [
+            torch.stack(
+                [torch.log(student_probs), torch.zeros(2, device=device)], dim=0
+            ),
+            torch.stack(
+                [torch.log(teacher_probs), torch.zeros(2, device=device)], dim=0
+            ),
+        ],
+        dim=0,
+    )
+    data = {
+        "input_ids": torch.tensor([[0, 1], [0, 1]], device=device, dtype=torch.int64),
+        "input_lengths": torch.tensor([2, 2], device=device, dtype=torch.int64),
+        "token_mask": torch.stack(
+            [
+                student_mask
+                if student_mask is not None
+                else torch.tensor([0.0, 1.0], device=device),
+                teacher_mask
+                if teacher_mask is not None
+                else torch.tensor([0.0, 1.0], device=device),
+            ],
+            dim=0,
+        ),
+        "sample_mask": torch.zeros(2, device=device),
+        "teacher_topk_logits": torch.zeros((2, 2, 1), device=device),
+        "teacher_topk_indices": torch.zeros((2, 2, 1), device=device, dtype=torch.int64),
+        "aux_pair_id": torch.tensor([0, 0], device=device, dtype=torch.int64),
+        "aux_is_teacher": torch.tensor([0, 1], device=device, dtype=torch.int64),
+        "aux_pair_reward": torch.tensor([reward_value, reward_value], device=device),
+        "aux_pair_weight": torch.tensor([1.0, 1.0], device=device),
+    }
+    return data, next_token_logits
+
+
+@pytest.mark.parametrize(
+    ("kl_type", "mixed_weight"),
+    [("forward", 0.5), ("reverse", 0.5), ("mixed", 0.25)],
+)
+def test_distillation_loss_aux_teacher_respects_kl_type(kl_type, mixed_weight):
+    data, student_logits = _build_aux_distillation_data(reward_value=1.0)
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": kl_type,
+            "mixed_kl_weight": mixed_weight,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 2.0,
         }
     )
 
     loss, metrics = loss_fn(
         student_logits,
         data,
-        global_valid_seqs=torch.sum(data["sample_mask"]),
-        global_valid_toks=torch.sum(
-            data["sample_mask"].unsqueeze(-1) * data["token_mask"]
-        ),
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(1.0),
     )
 
-    assert loss.dim() == 0
-    assert torch.isfinite(loss)
-    assert "loss" in metrics
+    teacher_probs = torch.tensor([0.6, 0.4])
+    student_probs = torch.tensor([0.8, 0.2])
+    forward_kl = torch.sum(
+        teacher_probs * (torch.log(teacher_probs) - torch.log(student_probs))
+    )
+    reverse_kl = torch.sum(
+        student_probs * (torch.log(student_probs) - torch.log(teacher_probs))
+    )
+    if kl_type == "forward":
+        expected_aux = forward_kl
+    elif kl_type == "reverse":
+        expected_aux = reverse_kl
+    else:
+        expected_aux = mixed_weight * forward_kl + (1.0 - mixed_weight) * reverse_kl
+
+    expected_total = 2.0 * expected_aux
+    torch.testing.assert_close(loss, expected_total, atol=1e-6, rtol=1e-6)
+    assert pytest.approx(metrics["aux_teacher_loss"], rel=1e-6, abs=1e-6) == float(
+        expected_aux
+    )
+
+
+def test_distillation_loss_aux_teacher_negative_reward_pushes_apart():
+    data, student_logits = _build_aux_distillation_data(reward_value=0.0)
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 1.0,
+        }
+    )
+    loss, metrics = loss_fn(
+        student_logits,
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(1.0),
+    )
+
+    teacher_probs = torch.tensor([0.6, 0.4])
+    student_probs = torch.tensor([0.8, 0.2])
+    expected_forward_kl = torch.sum(
+        teacher_probs * (torch.log(teacher_probs) - torch.log(student_probs))
+    )
+    torch.testing.assert_close(loss, -expected_forward_kl, atol=1e-6, rtol=1e-6)
+    assert metrics["aux_teacher_num_negative_pairs"] == 1.0
+
+
+def test_distillation_loss_aux_teacher_requires_binary_rewards():
+    data, student_logits = _build_aux_distillation_data(reward_value=0.5)
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 1.0,
+        }
+    )
+
+    with pytest.raises(ValueError, match="binary rewards only"):
+        loss_fn(
+            student_logits,
+            data,
+            global_valid_seqs=torch.tensor(1.0),
+            global_valid_toks=torch.tensor(1.0),
+        )
+
+
+def test_distillation_loss_aux_teacher_checks_response_token_count():
+    data, student_logits = _build_aux_distillation_data(
+        reward_value=1.0,
+        student_mask=torch.tensor([0.0, 1.0]),
+        teacher_mask=torch.tensor([0.0, 0.0]),
+    )
+    loss_fn = DistillationLossFn(
+        {
+            "kl_type": "forward",
+            "mixed_kl_weight": 0.5,
+            "zero_outside_topk": False,
+            "aux_teacher_loss_weight": 1.0,
+        }
+    )
+
+    with pytest.raises(ValueError, match="mismatched response-token counts"):
+        loss_fn(
+            student_logits,
+            data,
+            global_valid_seqs=torch.tensor(1.0),
+            global_valid_toks=torch.tensor(1.0),
+        )

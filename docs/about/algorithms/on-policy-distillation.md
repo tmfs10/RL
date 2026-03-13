@@ -7,13 +7,17 @@ We provide an example on-policy distillation experiment using the [DeepScaler da
 
 > [!NOTE]
 > Distillation now supports teacher/student tokenizer mismatch via GOLD-style alignment (`distillation.tokenizer_alignment_mode=auto`, default).  
-> The mismatch-alignment path currently requires `loss_fn.kl_type=forward`.
+> By default this uses the KL mismatch path (`loss_fn.kl_type=forward` required).
+> Set `loss_fn.use_uld_loss=true` to enable TRL GOLD ULD loss.
 
 > [!NOTE]
 > Self-distillation is available via `distillation.self_distillation=true`.
 > In this mode, teacher logits are computed from the student model by conditioning on:
 > `user("{prompt}\\n\\nGround truth solution:\\n{gold_solution}") + assistant(generated_response)`.
 > The gold-solution field defaults to `extra_env_info["gold_solution"]` and can be changed with `distillation.gold_solution_key`.
+> Optional auxiliary teacher loss can be enabled with `distillation.aux_weight>0`.
+> This requires self-distillation and binary `total_reward` values (0/1): reward=1 pulls teacher/student logits together, reward=0 pushes them apart.
+> GOLD ULD mode can also be enabled in self-distillation with `loss_fn.use_uld_loss=true`.
 
 ## On-policy Distillation Single Node
 
@@ -38,6 +42,23 @@ Run self-distillation (student-as-teacher) with:
 uv run python examples/run_distillation.py \
   distillation.self_distillation=true \
   distillation.gold_solution_key="gold_solution"
+
+# Enable auxiliary teacher loss in self-distillation (binary rewards only)
+uv run python examples/run_distillation.py \
+  distillation.self_distillation=true \
+  distillation.aux_weight=0.1
+```
+
+Run TRL GOLD ULD distillation with tokenizer alignment using:
+
+```sh
+uv run python examples/run_distillation.py \
+  distillation.tokenizer_alignment_mode=auto \
+  loss_fn.use_uld_loss=true \
+  loss_fn.use_extended_uld=true \
+  loss_fn.uld_use_hybrid_loss=true \
+  loss_fn.cross_entropy_weight=1.0 \
+  loss_fn.distillation_weight=1.0
 ```
 
 ## On-policy Distillation Multi-node
